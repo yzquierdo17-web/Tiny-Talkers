@@ -1,0 +1,72 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
+      # Signing key: from the KEYSTORE_B64 / KEYSTORE_PASS secrets if you add them,
+      # otherwise one is made on the first build and kept in the Actions cache,
+      # so each new APK installs over the last one.
+      - name: Restore signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/tt-key
+          key: tiny-talkers-signing-key-v1
+
+      - name: Prepare signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          mkdir -p ~/tt-key
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > ~/tt-key/release.jks
+            echo "$KEYSTORE_PASS" > ~/tt-key/pass
+          elif [ ! -f ~/tt-key/release.jks ]; then
+            openssl rand -hex 16 > ~/tt-key/pass
+            keytool -genkeypair -keystore ~/tt-key/release.jks -storepass "$(cat ~/tt-key/pass)" \
+              -keypass "$(cat ~/tt-key/pass)" -alias tinytalkers -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Tiny Talkers"
+          fi
+          echo "::add-mask::$(cat ~/tt-key/pass)"
+          echo "TT_KEYSTORE=$HOME/tt-key/release.jks" >> "$GITHUB_ENV"
+          echo "TT_KS_PASS=$(cat ~/tt-key/pass)" >> "$GITHUB_ENV"
+
+      - name: Build signed APK
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/release/app-release.apk TinyTalkers.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TinyTalkers-apk
+          path: TinyTalkers.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Tiny Talkers 1.0.${{ github.run_number }}
+          body: Download TinyTalkers.apk on your Android phone and tap it to install.
+          files: TinyTalkers.apk
+          make_latest: true
