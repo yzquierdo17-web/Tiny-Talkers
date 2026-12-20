@@ -5,6 +5,9 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.media.AudioAttributes;
+import android.media.MediaPlayer;
+import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -28,11 +31,13 @@ import android.widget.FrameLayout;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Locale;
 
 public class MainActivity extends Activity {
     private static final int REQ_MIC = 7;
+    private static final int REQ_REC = 8;
     private static final String HOME = "file:///android_asset/www/index.html";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -40,8 +45,16 @@ public class MainActivity extends Activity {
     private WebView web;
     private TextToSpeech tts;
     private boolean ttsReady = false;
-    private volatile String lastUtterance = null;
+    private volatile String waitingFor = null;
     private int batch = 0;
+    private JSONArray seq = null;
+    private int seqPos = 0;
+    private MediaPlayer player;
+    private MediaRecorder recorder;
+    private String recKeyNow = null;
+    private File recTmp = null;
+    private String pendingRecKey = null;
+    private final Runnable recAutoStop = this::recStop;
     private SpeechRecognizer recognizer;
     private String pendingLang = null;
 
@@ -85,12 +98,8 @@ public class MainActivity extends Activity {
             if (!ttsReady) return;
             tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                 @Override public void onStart(String id) { }
-                @Override public void onDone(String id) {
-                    if (id != null && id.equals(lastUtterance)) js("window.ttSpeakDone&&ttSpeakDone()");
-                }
-                @Override public void onError(String id) {
-                    if (id != null && id.equals(lastUtterance)) js("window.ttSpeakDone&&ttSpeakDone()");
-                }
+                @Override public void onDone(String id) { advanceIf(id); }
+                @Override public void onError(String id) { advanceIf(id); }
             });
         });
     }
@@ -145,26 +154,129 @@ public class MainActivity extends Activity {
         return Locale.US;
     }
 
+    /** Plays a list of parts one after another: {t,l,r} = phone voice, {rec:key} = a parent's recording. */
     private void speak(String json) {
-        if (!ttsReady) return;
-        try {
-            JSONArray parts = new JSONArray(json);
-            batch++;
-            tts.stop();
-            String last = null;
-            for (int i = 0; i < parts.length(); i++) {
-                JSONObject p = parts.getJSONObject(i);
-                String text = p.optString("t", "");
-                if (text.isEmpty()) continue;
-                tts.setLanguage(localeFor(p.optString("l", "en")));
-                tts.setSpeechRate((float) p.optDouble("r", 0.85));
-                tts.setPitch(1.12f);
-                String id = "b" + batch + "_" + i;
-                last = id;
-                tts.speak(text, i == 0 ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD, null, id);
+        stopSpeech();
+        try { seq = new JSONArray(json); } catch (Exception e) { seq = null; return; }
+        batch++;
+        seqPos = 0;
+        playNext();
+    }
+
+    private void advanceIf(String id) {
+        ui.post(() -> { if (id != null && id.equals(waitingFor)) { waitingFor = null; playNext(); } });
+    }
+
+    private void playNext() {
+        if (seq == null) return;
+        while (seqPos < seq.length()) {
+            JSONObject p = seq.optJSONObject(seqPos++);
+            if (p == null) continue;
+            String rec = p.optString("rec", "");
+            if (!rec.isEmpty()) {
+                File f = recFile(rec);
+                if (!f.exists()) continue;
+                final String id = "r" + batch + "_" + seqPos;
+                waitingFor = id;
+                try {
+                    releasePlayer();
+                    player = new MediaPlayer();
+                    player.setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
+                    player.setDataSource(f.getAbsolutePath());
+                    player.setOnCompletionListener(mp -> advanceIf(id));
+                    player.setOnErrorListener((mp, w, x) -> { advanceIf(id); return true; });
+                    player.prepare();
+                    player.start();
+                    return;
+                } catch (Exception e) { waitingFor = null; continue; }
             }
-            lastUtterance = last;
-        } catch (Exception ignored) { }
+            String text = p.optString("t", "");
+            if (text.isEmpty() || !ttsReady) continue;
+            tts.setLanguage(localeFor(p.optString("l", "en")));
+            tts.setSpeechRate((float) p.optDouble("r", 0.85));
+            tts.setPitch(1.12f);
+            String id = "s" + batch + "_" + seqPos;
+            waitingFor = id;
+            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id);
+            return;
+        }
+        seq = null;
+        js("window.ttSpeakDone&&ttSpeakDone()");
+    }
+
+    private void releasePlayer() {
+        if (player != null) { try { player.stop(); } catch (Exception ignored) { } player.release(); player = null; }
+    }
+
+    private void stopSpeech() {
+        seq = null;
+        waitingFor = null;
+        if (ttsReady) tts.stop();
+        releasePlayer();
+    }
+
+    // ---------- parent voice recordings ----------
+    private File recDir() { File d = new File(getFilesDir(), "voice"); if (!d.exists()) d.mkdirs(); return d; }
+    private static String safe(String key) { return key.replaceAll("[^A-Za-z0-9_-]", "_"); }
+    private File recFile(String key) { return new File(recDir(), safe(key) + ".m4a"); }
+
+    private void recStart(String key) {
+        if (!hasMic()) {
+            pendingRecKey = key;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_REC);
+            return;
+        }
+        recStop();
+        stopAll();
+        try {
+            recTmp = new File(recDir(), safe(key) + ".tmp.m4a");
+            recorder = Build.VERSION.SDK_INT >= 31 ? new MediaRecorder(this) : new MediaRecorder();
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+            recorder.setAudioEncodingBitRate(96000);
+            recorder.setAudioSamplingRate(44100);
+            recorder.setOutputFile(recTmp.getAbsolutePath());
+            recorder.prepare();
+            recorder.start();
+            recKeyNow = key;
+            ui.postDelayed(recAutoStop, 6000);
+            js("window.ttRec&&ttRec('started'," + JSONObject.quote(key) + ")");
+        } catch (Exception e) {
+            if (recorder != null) { recorder.release(); recorder = null; }
+            js("window.ttRec&&ttRec('error'," + JSONObject.quote(key) + ")");
+        }
+    }
+
+    private void recStop() {
+        ui.removeCallbacks(recAutoStop);
+        if (recorder == null) return;
+        String key = recKeyNow;
+        boolean ok = true;
+        try { recorder.stop(); } catch (Exception e) { ok = false; }
+        recorder.release();
+        recorder = null;
+        recKeyNow = null;
+        if (key == null) return;
+        if (ok && recTmp != null && recTmp.length() > 0) {
+            File out = recFile(key);
+            out.delete();
+            ok = recTmp.renameTo(out);
+        } else ok = false;
+        if (recTmp != null) recTmp.delete();
+        js("window.ttRec&&ttRec('" + (ok ? "stopped" : "error") + "'," + JSONObject.quote(key) + ")");
+    }
+
+    private String recList() {
+        JSONArray a = new JSONArray();
+        File[] fs = recDir().listFiles();
+        if (fs != null) for (File f : fs) {
+            String n = f.getName();
+            if (n.endsWith(".m4a") && !n.endsWith(".tmp.m4a")) a.put(n.substring(0, n.length() - 4));
+        }
+        return a.toString();
     }
 
     // ---------- speech in ----------
@@ -226,13 +338,20 @@ public class MainActivity extends Activity {
     }
 
     private void stopAll() {
-        if (ttsReady) tts.stop();
+        stopSpeech();
         if (recognizer != null) recognizer.cancel();
     }
 
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         super.onRequestPermissionsResult(code, perms, results);
+        boolean granted = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
+        if (code == REQ_REC) {
+            String k = pendingRecKey; pendingRecKey = null;
+            if (k == null) return;
+            if (granted) recStart(k); else js("window.ttRec&&ttRec('denied'," + JSONObject.quote(k) + ")");
+            return;
+        }
         if (code != REQ_MIC) return;
         if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED && pendingLang != null) {
             startRecognizer(pendingLang);
@@ -248,6 +367,10 @@ public class MainActivity extends Activity {
         @JavascriptInterface public void stop() { ui.post(MainActivity.this::stopAll); }
         @JavascriptInterface public void listen(String lang) { ui.post(() -> MainActivity.this.listen(lang)); }
         @JavascriptInterface public boolean canListen() { return SpeechRecognizer.isRecognitionAvailable(MainActivity.this); }
+        @JavascriptInterface public void recStart(String key) { ui.post(() -> MainActivity.this.recStart(key)); }
+        @JavascriptInterface public void recStop() { ui.post(MainActivity.this::recStop); }
+        @JavascriptInterface public boolean recDelete(String key) { return recFile(key).delete(); }
+        @JavascriptInterface public String recList() { return MainActivity.this.recList(); }
         @JavascriptInterface public void lockApp() {
             ui.post(() -> { try { startLockTask(); } catch (Exception ignored) { } });
         }
@@ -271,14 +394,23 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        recStop();
         stopAll();
         js("window.ttPause&&ttPause()");
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        js("window.ttResume&&ttResume()");
     }
 
     @Override
     protected void onDestroy() {
         if (tts != null) tts.shutdown();
         if (recognizer != null) recognizer.destroy();
+        releasePlayer();
+        if (recorder != null) { recorder.release(); recorder = null; }
         if (web != null) { web.destroy(); web = null; }
         super.onDestroy();
     }
